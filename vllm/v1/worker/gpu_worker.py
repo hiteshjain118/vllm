@@ -150,6 +150,12 @@ class Worker(WorkerBase):
 
         # Buffers saved before sleep
         self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
+        # Parameters saved before sleep as a defensive fallback for tensors that
+        # escape CuMemAllocator's pool tracking (e.g. weights allocated by
+        # `--trust-remote-code` custom modeling code, or multimodal-encoder tensors
+        # allocated outside `use_memory_pool_with_allocator`). See issue #47654.
+        # Populated by `sleep()` after the backend suspend, drained by `wake_up()`.
+        self._sleep_saved_parameters: dict[str, torch.Tensor] = {}
 
         # Weight transfer engine is created in `load_model` once the model
         # is available, since the engine needs a reference to the model.
@@ -197,6 +203,28 @@ class Worker(WorkerBase):
 
         self._get_sleep_mode_backend().suspend(level)
 
+        # Defensive parameter-level offload for tensors that escape the
+        # CuMemAllocator pool. On CUDA with the pool active, the backend suspend
+        # only offloads allocations tracked in `pointer_to_data`; parameters
+        # allocated OUTSIDE `use_memory_pool_with_allocator` (e.g. weights loaded
+        # by `--trust-remote-code` custom modeling code, or multimodal-encoder
+        # tensors set up before the pool context) stay resident on GPU. That leak
+        # is fine for single-tenant boxes but breaks multi-process shared-GPU
+        # sleep-swap: physical HBM stays committed to the "sleeping" tenant, and a
+        # peer's `wake_up()` fails with a raw `cumem_allocator.cpp:163` OOM.
+        # See vllm-project/vllm#47654.
+        #
+        # Walk `model.named_parameters()` and offload any that:
+        #  (a) still live on the accelerator device, AND
+        #  (b) are not already tracked by the pool (their storage data_ptr is
+        #      absent from the allocator's pointer_to_data),
+        # copying the .data to CPU and swapping in a placeholder tensor so the
+        # nn.Module structure is preserved. Restored in `wake_up()`.
+        #
+        # No-op if nothing leaked: the walk finds zero untracked parameters and
+        # `_sleep_saved_parameters` stays empty.
+        self._offload_untracked_parameters(level)
+
         torch.accelerator.synchronize()
         deadline = time.monotonic() + (5.0 if current_platform.is_rocm() else 0)
         while True:
@@ -215,6 +243,11 @@ class Worker(WorkerBase):
         )
 
     def wake_up(self, tags: list[str] | None = None) -> None:
+        # Restore untracked parameters BEFORE the backend resume, so that the
+        # backend's `create_and_map` calls for pool-tracked allocations don't
+        # race with our CPU->GPU copies for the un-tracked ones. See #47654.
+        self._restore_untracked_parameters()
+
         self._get_sleep_mode_backend().resume(tags)
 
         # Restore the buffers after level 2 sleep
@@ -227,6 +260,84 @@ class Worker(WorkerBase):
 
         if tags is None or "kv_cache" in tags:
             self.model_runner.post_kv_cache_wake_up()
+
+    def _offload_untracked_parameters(self, level: int) -> None:
+        """Defensive fallback for sleep-mode HBM leaks. See sleep() docstring."""
+        # Level-2 fully discards weights so parameter offload is not needed;
+        # only the level-1 (default) path has to worry about the leak.
+        if level != 1:
+            return
+        if not current_platform.is_cuda_alike():
+            return
+        if not self.vllm_config.model_config.enable_cumem_allocator:
+            return
+
+        model = getattr(self.model_runner, "model", None)
+        if model is None:
+            return
+
+        # Discover which parameters ARE tracked by CuMemAllocator so we don't
+        # double-offload. The allocator keeps a pointer_to_data map; a parameter
+        # whose storage's data_ptr is in that map is already handled by suspend()
+        # (its physical HBM was unmapped) and we must NOT touch it.
+        tracked_ptrs: set[int] = set()
+        try:
+            from vllm.device_allocator import get_mem_allocator_instance
+
+            allocator = get_mem_allocator_instance()
+            tracked_ptrs = set(getattr(allocator, "pointer_to_data", {}).keys())
+        except Exception:
+            # If the allocator can't be introspected (non-standard backend, etc.),
+            # fall through and offload nothing — matches pre-patch behavior.
+            return
+
+        for name, param in model.named_parameters():
+            data = param.data
+            if not data.is_cuda:
+                continue
+            try:
+                storage_ptr = data.untyped_storage().data_ptr()
+            except Exception:
+                storage_ptr = data.data_ptr()
+            if storage_ptr in tracked_ptrs:
+                continue
+            # Untracked GPU-resident parameter — this is the leak case.
+            # Copy to pinned host memory and swap in a meta placeholder so the
+            # module structure is preserved for `wake_up()`.
+            cpu_copy = data.detach().to("cpu", copy=True, non_blocking=False)
+            self._sleep_saved_parameters[name] = cpu_copy
+            param.data = torch.empty(0, dtype=data.dtype, device="meta")
+
+        if self._sleep_saved_parameters:
+            saved_bytes = sum(
+                t.numel() * t.element_size()
+                for t in self._sleep_saved_parameters.values()
+            )
+            logger.info(
+                "Sleep mode offloaded %s untracked parameters to CPU "
+                "(%s GiB) as fallback for #47654.",
+                len(self._sleep_saved_parameters),
+                format_gib(saved_bytes),
+            )
+
+    def _restore_untracked_parameters(self) -> None:
+        """Restore parameters offloaded by `_offload_untracked_parameters`."""
+        if not self._sleep_saved_parameters:
+            return
+        model = getattr(self.model_runner, "model", None)
+        if model is None:
+            self._sleep_saved_parameters = {}
+            return
+        # Build a name -> parameter map once (nn.Module.get_parameter walks the
+        # tree per call; for O(N) parameters this is cheaper).
+        params_by_name = dict(model.named_parameters())
+        for name, cpu_copy in self._sleep_saved_parameters.items():
+            param = params_by_name.get(name)
+            if param is None:
+                # Model structure shifted between sleep and wake — drop the copy.
+                continue
+            param.data = cpu_copy.to(param.device if param.device.type != "meta" else "cuda")
+        self._sleep_saved_parameters = {}
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if (
